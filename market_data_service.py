@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-from datetime import timezone
 from typing import Iterable
 
 import pandas as pd
-import streamlit as st
 
 from db import get_conn
 
@@ -89,6 +87,10 @@ def _ib_problem(row: pd.Series, now_utc: pd.Timestamp) -> str:
         if bid > ask:
             problems.append("bid > ask")
 
+    status = _clean(row.get("trade_status")).lower()
+    if status and status not in {"open", "trading"}:
+        problems.append(f"trade status {status}")
+
     if _clean(row.get("delayed")).lower() == "d":
         problems.append("delayed")
 
@@ -130,42 +132,51 @@ def _load_raw_ib(contracts: Iterable[str] | None = None) -> pd.DataFrame:
 
 
 def _load_a1(contracts: Iterable[str] | None = None) -> pd.DataFrame:
+    """Load A1 IBKR quotes, preserving the actual bid/ask/status and update time."""
     cols = _columns("a1_md_all")
     key = "instrument_code" if "instrument_code" in cols else ("contract" if "contract" in cols else None)
-    mtm_col = "MTM" if "MTM" in cols else ("mtm" if "mtm" in cols else None)
-    if not key or not mtm_col:
-        return pd.DataFrame(columns=["contract", "a1_mtm"])
-    sql = f'SELECT {key}, "{mtm_col}" FROM public.a1_md_all'
-    params = ()
+    required = {"bid", "ask", "trading_status", "updated_at", "source"}
+    output_cols = ["contract", "a1_bid", "a1_ask", "a1_status", "a1_updated_at"]
+    if not key or not required.issubset(cols):
+        return pd.DataFrame(columns=output_cols)
+
     contracts = [str(x).strip() for x in (contracts or []) if str(x).strip()]
+    aliases = set(contracts)
+    for c in contracts:
+        if c.startswith("IB:"):
+            aliases.add("IBKR:" + c[3:])
+        elif c.startswith("IBKR:"):
+            aliases.add("IB:" + c[5:])
+
+    sql = (f'SELECT "{key}", bid, ask, trading_status, updated_at '
+           'FROM public.a1_md_all WHERE upper(trim(source)) = %s')
+    params: list = ["IBKR"]
     if contracts:
-        # A1 historically may use IBKR: while B1_WEB uses IB:.
-        aliases = set(contracts)
-        for c in contracts:
-            if c.startswith("IB:"):
-                aliases.add("IBKR:" + c[3:])
-            elif c.startswith("IBKR:"):
-                aliases.add("IB:" + c[5:])
-        sql += f" WHERE {key} = ANY(%s)"
-        params = (list(aliases),)
+        sql += f' AND "{key}" = ANY(%s)'
+        params.append(list(aliases))
+
     conn = get_conn()
     with conn.cursor() as cur:
-        cur.execute(sql, params)
+        cur.execute(sql, tuple(params))
         rows = cur.fetchall()
-    out = pd.DataFrame(rows, columns=["a1_contract", "a1_mtm"])
+
+    out = pd.DataFrame(rows, columns=["a1_contract", "a1_bid", "a1_ask", "a1_status", "a1_updated_at"])
     if out.empty:
-        return pd.DataFrame(columns=["contract", "a1_mtm"])
-    out["contract"] = out["a1_contract"].fillna("").astype(str).str.strip().str.replace(r"^IBKR:", "IB:", regex=True)
-    out["a1_mtm"] = pd.to_numeric(out["a1_mtm"], errors="coerce")
-    return out[["contract", "a1_mtm"]].dropna(subset=["a1_mtm"]).drop_duplicates("contract", keep="last")
+        return pd.DataFrame(columns=output_cols)
+    out["contract"] = (out["a1_contract"].fillna("").astype(str).str.strip()
+                       .str.replace(r"^IBKR:", "IB:", regex=True))
+    out["a1_bid"] = pd.to_numeric(out["a1_bid"], errors="coerce")
+    out["a1_ask"] = pd.to_numeric(out["a1_ask"], errors="coerce")
+    out["a1_updated_at"] = pd.to_datetime(out["a1_updated_at"], utc=True, errors="coerce")
+    out = out.sort_values("a1_updated_at", na_position="first")
+    return out[output_cols].drop_duplicates("contract", keep="last")
 
 
 def get_effective_ib_data(contracts: Iterable[str] | None = None) -> pd.DataFrame:
-    """Return md_snap-shaped IB data with optional A1 fallback.
+    """Return md_snap-shaped IB data, with validated A1 fallback where enabled.
 
-    Raw md_snap is never changed. If override is ON, only delayed/stale/invalid
-    IB rows are replaced, and only when a positive A1 MTM exists. A1 has one
-    price, so effective bid=ask=MTM. `delayed='a1'` marks the replacement.
+    Raw md_snap is never changed. A1 fallback uses its actual bid/ask, its
+    trading_status (TRADING -> open), and per-instrument updated_at freshness.
     """
     raw = _load_raw_ib(contracts)
     if raw.empty:
@@ -186,17 +197,38 @@ def get_effective_ib_data(contracts: Iterable[str] | None = None) -> pd.DataFram
     a1 = _load_a1(raw.loc[raw["ib_bad"], "contract"].tolist())
     if a1.empty:
         return raw
-    a1_map = dict(zip(a1["contract"], a1["a1_mtm"]))
+    a1_map = a1.set_index("contract").to_dict(orient="index")
+
     for idx in raw.index[raw["ib_bad"]]:
-        mtm = _num(a1_map.get(raw.at[idx, "contract"]))
-        if mtm is None or mtm <= 0:
+        item = a1_map.get(raw.at[idx, "contract"])
+        if not item:
             continue
-        raw.at[idx, "bid"] = mtm
-        raw.at[idx, "ask"] = mtm
+        bid, ask = _num(item.get("a1_bid")), _num(item.get("a1_ask"))
+        if bid is None or ask is None or bid <= 0 or ask <= 0 or bid > ask:
+            continue
+
+        ts = item.get("a1_updated_at")
+        if ts is None or pd.isna(ts):
+            continue
+        ts = pd.Timestamp(ts)
+        ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+        age = (now - ts).total_seconds()
+        if not (0 <= age <= IB_MAX_AGE_SECONDS):
+            continue
+
+        a1_status = _clean(item.get("a1_status"))
+        if not a1_status:
+            continue
+        effective_status = "open" if a1_status.upper() == "TRADING" else a1_status
+
+        raw.at[idx, "bid"] = bid
+        raw.at[idx, "ask"] = ask
+        raw.at[idx, "trade_status"] = effective_status
+        raw.at[idx, "snapshot_at"] = ts.to_pydatetime()
         raw.at[idx, "delayed"] = "a1"
         raw.at[idx, "effective_source"] = "A1"
         raw.at[idx, "replaced_by_a1"] = True
-        # A1 is accepted as the live fallback; keep IB trade_status for ts flag.
+
     return raw
 
 
