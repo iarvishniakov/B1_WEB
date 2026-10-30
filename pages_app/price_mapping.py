@@ -6,229 +6,117 @@ from market_data_service import get_effective_ib_data
 from formatters import fmt_auto
 
 
-# --------------------------------------------------
-# Load data
-# --------------------------------------------------
-
 @st.cache_data(ttl=1)
 def load_price_mapping_data():
-
-    conn = get_conn()
-
-    mapping_sql = """
-        SELECT
-            contract,
-            bid,
-            ask,
-            pc1,
-            r1,
-            pc2,
-            r2,
-            p1_b,
-            p2_b,
-            map_src_c,
-            p1_a,
-            p2_a
+    sql = """
+        SELECT contract, bid, ask, pc1, r1, pc2, r2,
+               p1_b, p2_b, map_src_c, p1_a, p2_a
         FROM public.b1_price_mapping
     """
-
-
-
+    conn = get_conn()
     with conn.cursor() as cur:
+        cur.execute(sql)
+        rows = cur.fetchall()
+        cols = [d.name for d in cur.description]
+    mapping = pd.DataFrame(rows, columns=cols)
 
-        # b1_price_mapping
-        cur.execute(mapping_sql)
-
-        mapping_rows = cur.fetchall()
-        mapping_cols = [d[0] for d in cur.description]
-
-        df_mapping = pd.DataFrame(
-            mapping_rows,
-            columns=mapping_cols
-        )
-
-    # Effective IB feed: A1 replacements appear with delayed="a1".
-    df_md = get_effective_ib_data()
-    keep = [c for c in ["contract", "trade_status", "delayed"] if c in df_md.columns]
-    df_md = df_md[keep].copy() if keep else pd.DataFrame(columns=["contract", "trade_status", "delayed"])
-
-    return df_mapping, df_md
+    # Fetch all effective IB contracts, including the A1 fallback.
+    md = get_effective_ib_data()
+    needed = ["contract", "bid", "ask", "trade_status", "delayed"]
+    if md.empty or "contract" not in md.columns:
+        md = pd.DataFrame(columns=needed)
+    else:
+        for col in needed:
+            if col not in md.columns:
+                md[col] = None
+        md = md[needed].copy()
+    return mapping, md
 
 
-# --------------------------------------------------
-# Build table
-# --------------------------------------------------
-
-def build_price_mapping(
-    df_mapping: pd.DataFrame,
-    df_md: pd.DataFrame
-) -> pd.DataFrame:
+def build_price_mapping(df_mapping: pd.DataFrame, df_md: pd.DataFrame) -> pd.DataFrame:
+    cols = ["contract", "bid", "ask", "src", "ratio", "src.bid", "src.ask", "src ts"]
+    if df_mapping.empty:
+        return pd.DataFrame(columns=cols)
 
     out = df_mapping.copy()
+    for col in ("contract", "pc1", "pc2", "map_src_c"):
+        out[col] = out[col].fillna("").astype(str).str.strip()
+    for col in ("bid", "ask", "r1", "r2", "p1_b", "p2_b", "p1_a", "p2_a"):
+        out[col] = pd.to_numeric(out[col], errors="coerce")
+
     md = df_md.copy()
+    for col in ("contract", "trade_status", "delayed"):
+        if col not in md.columns:
+            md[col] = ""
+        md[col] = md[col].fillna("").astype(str).str.strip()
+    for col in ("bid", "ask"):
+        if col not in md.columns:
+            md[col] = None
+        md[col] = pd.to_numeric(md[col], errors="coerce")
+    md = md.drop_duplicates("contract", keep="last").set_index("contract")
+    quotes = md.to_dict("index")
 
-    # ----------------------------------------------
-    # Clean string columns
-    # ----------------------------------------------
+    results = []
+    for _, row in out.iterrows():
+        contract = row["contract"]
+        candidates = []
+        for n in (1, 2):
+            pc = row[f"pc{n}"]
+            if not pc:
+                continue
+            ratio = row[f"r{n}"]
+            bid, ask = row[f"p{n}_b"], row[f"p{n}_a"]
+            status = ""
+            if pc.startswith("IB:"):
+                effective = quotes.get(pc)
+                if effective is not None:
+                    bid, ask = effective["bid"], effective["ask"]
+                    status = (effective["trade_status"] + " " + effective["delayed"]).strip()
+                    # The effective quote must be open and have a valid bid/ask.
+                    valid = (
+                        effective["trade_status"].lower() in ("open", "trading")
+                        and pd.notna(bid) and pd.notna(ask)
+                        and bid > 0 and ask > 0 and bid <= ask
+                    )
+                else:
+                    valid = False
+            else:
+                # Preserve existing database-supplied mapping for non-IB sources.
+                valid = (pd.notna(bid) and pd.notna(ask) and bid > 0 and ask > 0 and bid <= ask)
+            if pd.isna(ratio) or ratio <= 0:
+                valid = False
+            candidates.append(dict(pc=pc, ratio=ratio, bid=bid, ask=ask, status=status, valid=valid))
 
-    for col in ["contract", "pc1", "pc2", "map_src_c"]:
-        out[col] = (
-            out[col]
-            .fillna("")
-            .astype(str)
-            .str.strip()
-        )
+        # Respect the upstream selected source when it remains valid.
+        selected = next((c for c in candidates if c["pc"] == row["map_src_c"] and c["valid"]), None)
+        if selected is None:
+            selected = next((c for c in candidates if c["valid"]), None)
 
-    md["contract"] = (
-        md["contract"]
-        .fillna("")
-        .astype(str)
-        .str.strip()
-    )
+        if selected is not None:
+            src = selected["pc"]
+            ratio = selected["ratio"]
+            src_bid, src_ask = selected["bid"], selected["ask"]
+            bid, ask = src_bid * ratio, src_ask * ratio
+            src_ts = selected["status"]
+        else:
+            src = "no mapping"
+            ratio = None
+            src_bid = src_ask = None
+            bid = ask = 0.0
+            src_ts = ""
 
-    # ----------------------------------------------
-    # Numeric safety
-    # ----------------------------------------------
+        results.append({
+            "contract": contract.removeprefix("MP:"),
+            "bid": bid,
+            "ask": ask,
+            "src": src.removeprefix("IB:"),
+            "ratio": ratio,
+            "src.bid": src_bid,
+            "src.ask": src_ask,
+            "src ts": src_ts,
+        })
+    return pd.DataFrame(results, columns=cols)
 
-    numeric_cols = [
-        "bid",
-        "ask",
-        "r1",
-        "r2",
-        "p1_b",
-        "p2_b",
-        "p1_a",
-        "p2_a",
-    ]
-
-    for col in numeric_cols:
-        out[col] = pd.to_numeric(
-            out[col],
-            errors="coerce"
-        )
-
-    # ----------------------------------------------
-    # Display contract
-    # remove MP:
-    # ----------------------------------------------
-
-    out["contract_display"] = (
-        out["contract"]
-        .str.replace(r"^MP:", "", regex=True)
-    )
-
-    # ----------------------------------------------
-    # Source
-    #
-    # Keep original source for lookup,
-    # but remove IB: for display.
-    # ----------------------------------------------
-
-    out["src_original"] = out["map_src_c"]
-
-    out["src"] = (
-        out["map_src_c"]
-        .str.replace(r"^IB:", "", regex=True)
-    )
-
-    # ----------------------------------------------
-    # Is source pc1?
-    # ----------------------------------------------
-
-    is_pc1 = (
-        out["map_src_c"] == out["pc1"]
-    )
-
-    # ----------------------------------------------
-    # Ratio
-    # ----------------------------------------------
-
-    out["ratio"] = out["r2"]
-
-    out.loc[is_pc1, "ratio"] = (
-        out.loc[is_pc1, "r1"]
-    )
-
-    # ----------------------------------------------
-    # Source bid
-    # ----------------------------------------------
-
-    out["src.bid"] = out["p2_b"]
-
-    out.loc[is_pc1, "src.bid"] = (
-        out.loc[is_pc1, "p1_b"]
-    )
-
-    # ----------------------------------------------
-    # Source ask
-    # ----------------------------------------------
-
-    out["src.ask"] = out["p2_a"]
-
-    out.loc[is_pc1, "src.ask"] = (
-        out.loc[is_pc1, "p1_a"]
-    )
-
-    # ----------------------------------------------
-    # Build md_snap lookup
-    #
-    # contract ->
-    # trade_status + " " + delayed
-    # ----------------------------------------------
-
-    md["trade_status"] = (
-        md["trade_status"]
-        .fillna("")
-        .astype(str)
-        .str.strip()
-    )
-
-    md["delayed"] = (
-        md["delayed"]
-        .fillna("")
-        .astype(str)
-        .str.strip()
-    )
-
-    md["src_ts"] = (
-        md["trade_status"] + " " + md["delayed"]
-    ).str.strip()
-
-    src_ts_map = dict(
-        zip(
-            md["contract"],
-            md["src_ts"]
-        )
-    )
-
-    # Lookup uses original source including IB:
-    out["src ts"] = (
-        out["src_original"]
-        .map(src_ts_map)
-        .fillna("")
-    )
-
-    # ----------------------------------------------
-    # Final table
-    # ----------------------------------------------
-
-    final = pd.DataFrame({
-        "contract": out["contract_display"],
-        "bid": out["bid"],
-        "ask": out["ask"],
-        "src": out["src"],
-        "ratio": out["ratio"],
-        "src.bid": out["src.bid"],
-        "src.ask": out["src.ask"],
-        "src ts": out["src ts"],
-    })
-
-    return final
-
-
-# --------------------------------------------------
-# Styling
-# --------------------------------------------------
 
 def style_price_mapping(df: pd.DataFrame):
     def style_src(value):
@@ -236,61 +124,23 @@ def style_price_mapping(df: pd.DataFrame):
             return "color: red; text-align: center;"
         return "color: green; text-align: center;"
 
-    styler = (
+    return (
         df.style
         .format({
-            # Main bid / ask: always 2 decimals
             "bid": lambda x: "" if pd.isna(x) else f"{x:,.2f}",
             "ask": lambda x: "" if pd.isna(x) else f"{x:,.2f}",
-
-            # Other numerical columns: keep existing automatic formatting
             "ratio": fmt_auto,
             "src.bid": fmt_auto,
             "src.ask": fmt_auto,
         })
-        # Center ALL cells
-        .set_properties(
-            **{"text-align": "center"}
-        )
-        # Contract remains bold
-        .set_properties(
-            subset=["contract"],
-            **{
-                "font-weight": "bold",
-                "text-align": "center",
-            }
-        )
-        # Center column headers as well
-        .set_table_styles([
-            {
-                "selector": "th",
-                "props": [
-                    ("text-align", "center"),
-                ],
-            }
-        ])
-        # src green/red
+        .set_properties(**{"text-align": "center"})
+        .set_properties(subset=["contract"], **{"font-weight": "bold", "text-align": "center"})
+        .set_table_styles([{"selector": "th", "props": [("text-align", "center")]}])
         .map(style_src, subset=["src"])
     )
 
-    return styler
-
-
-# --------------------------------------------------
-# Render page
-# --------------------------------------------------
 
 def render_price_mapping_page():
-
     df_mapping, df_md = load_price_mapping_data()
-
-    df_price_mapping = build_price_mapping(
-        df_mapping,
-        df_md
-    )
-
-    st.dataframe(
-        style_price_mapping(df_price_mapping),
-        use_container_width=True,
-        hide_index=True,
-    )
+    df_price_mapping = build_price_mapping(df_mapping, df_md)
+    st.dataframe(style_price_mapping(df_price_mapping), width="stretch", hide_index=True)
