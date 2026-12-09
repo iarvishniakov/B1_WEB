@@ -17,6 +17,10 @@ from pages_app.fair_values import (
     render_fair_values_page,
 )
 
+from pages_app.fair_values_calendars import (
+    render_fair_values_calendars_page,
+)
+
 from pages_app.yields_graphs import (
     render_yields_graphs_page,
 )
@@ -98,6 +102,7 @@ page = st.sidebar.radio(
     [
         "Spreads",
         "Fair Values",
+        "Fair Values (Calendars)",
         "Yields Graphs",
         "Index Arb",
         "Russian SSF Rates",
@@ -126,6 +131,10 @@ try:
     elif page == "Fair Values":
 
         render_fair_values_page()
+
+    elif page == "Fair Values (Calendars)":
+
+        render_fair_values_calendars_page()
 
     elif page == "Yields Graphs":
 
