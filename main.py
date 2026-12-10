@@ -1,4 +1,53 @@
+import hmac
 import streamlit as st
+
+# ============================================================
+# PAGE CONFIG
+# ============================================================
+
+st.set_page_config(
+    page_title="B1 Dashboard",
+    layout="wide",
+)
+
+
+# ============================================================
+# PASSWORD GATE
+# ============================================================
+
+def require_password():
+    try:
+        expected = st.secrets["APP_PASSWORD"]
+        if not isinstance(expected, str) or not expected:
+            raise ValueError("Invalid password configuration")
+    except Exception:
+        st.error("Access password is not configured. Contact the administrator.")
+        st.stop()
+
+    if st.session_state.get("_b1_authenticated", False):
+        return
+
+    st.title("B1_WEB")
+    st.caption("Restricted access")
+    with st.form("_b1_login", clear_on_submit=True):
+        password = st.text_input("Password", type="password")
+        submitted = st.form_submit_button("Sign in")
+    if submitted:
+        if hmac.compare_digest(password.encode("utf-8"), expected.encode("utf-8")):
+            st.session_state["_b1_authenticated"] = True
+            st.rerun()
+        else:
+            st.error("Incorrect password.")
+    st.stop()
+
+
+require_password()
+
+if st.sidebar.button("Logout", key="_b1_logout"):
+    st.session_state.clear()
+    st.rerun()
+
+
 from streamlit_autorefresh import (
     st_autorefresh,
 )
@@ -59,16 +108,6 @@ from pages_app.models import (
 
 from pages_app.settings import (
     render_settings_page,
-)
-
-
-# ============================================================
-# PAGE CONFIG
-# ============================================================
-
-st.set_page_config(
-    page_title="B1 Dashboard",
-    layout="wide",
 )
 
 
